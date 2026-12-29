@@ -779,6 +779,24 @@ public:
         if (ctx->weight_adapter) {
             w = ctx->weight_adapter->patch_weight(ctx, w, prefix + "weight");
         }
+        const bool is_meta = ctx->backend != nullptr &&
+                             ggml_backend_get_device(ctx->backend) != nullptr &&
+                             ggml_backend_dev_type(ggml_backend_get_device(ctx->backend)) == GGML_BACKEND_DEVICE_TYPE_META;
+        const bool is_split_qk_norm = is_meta && hidden_size > 256 &&
+                                      (ends_with(prefix, "q_norm.") || ends_with(prefix, "k_norm.") ||
+                                       ends_with(prefix, "norm_q.") || ends_with(prefix, "norm_k.") ||
+                                       ends_with(prefix, "norm_k_img."));
+        if (is_split_qk_norm) {
+            // Distributed RMSNorm when x is split along axis 0 across TP devices:
+            // rms_norm(x) = x / sqrt(allreduce(sum_rows(x^2)) / D + eps) * w
+            auto sq   = ggml_sqr(ctx->ggml_ctx, x);
+            auto sum  = ggml_sum_rows(ctx->ggml_ctx, sq);
+            auto mean = ggml_scale_bias(ctx->ggml_ctx, sum, 1.0f / static_cast<float>(x->ne[0]), eps);
+            auto rms  = ggml_sqrt(ctx->ggml_ctx, mean);
+            x         = ggml_div(ctx->ggml_ctx, x, rms);
+            x         = ggml_mul(ctx->ggml_ctx, x, w);
+            return x;
+        }
         x = ggml_rms_norm(ctx->ggml_ctx, x, eps);
         // The affine multiply may run on a different backend after normalization falls back.
         x = ggml_mul(ctx->ggml_ctx, x, w);

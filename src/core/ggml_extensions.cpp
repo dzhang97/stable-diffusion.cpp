@@ -693,8 +693,11 @@ void sd_ggml_register_extensions(ggml_backend_t backend) {
     if (!backend) {
         return;
     }
-    auto device    = ggml_backend_get_device(backend);
-    auto reg       = ggml_backend_dev_backend_reg(device);
+    auto device = ggml_backend_get_device(backend);
+    auto reg    = device ? ggml_backend_dev_backend_reg(device) : nullptr;
+    if (!reg) {
+        return;
+    }
     const bool cpu = ggml_backend_reg_get_proc_address(reg, "ggml_ext_cpu_parallel_v1") != nullptr;
     static std::mutex mutex;
     static std::unordered_set<ggml_backend_dev_t> registered;

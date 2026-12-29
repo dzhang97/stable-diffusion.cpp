@@ -1567,7 +1567,19 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
                     return false;
 #endif
             }
-            ggml_backend_buffer_t buffer = cached_buffer ? cached_buffer.release() : ggml_backend_buft_alloc_buffer(params_buft, chunk_size);
+            ggml_backend_buffer_t buffer = nullptr;
+            const bool is_meta_buft = ggml_backend_buft_get_device(params_buft) != nullptr &&
+                                      ggml_backend_dev_type(ggml_backend_buft_get_device(params_buft)) == GGML_BACKEND_DEVICE_TYPE_META;
+            if (is_meta_buft) {
+                std::vector<ggml_tensor*> chunk_tensors;
+                chunk_tensors.reserve(chunk.size());
+                for (TensorState* state : chunk) {
+                    chunk_tensors.push_back(state->tensor);
+                }
+                buffer = ggml_backend_buft_alloc_buffer_n(params_buft, chunk_tensors.data(), static_cast<int>(chunk_tensors.size()));
+            } else {
+                buffer = cached_buffer ? cached_buffer.release() : ggml_backend_buft_alloc_buffer(params_buft, chunk_size);
+            }
             if (buffer == nullptr) {
                 LOG_ERROR("model manager alloc params backend buffer failed, size = %.2fMB",
                           chunk_size / (1024.0 * 1024.0));
@@ -1577,30 +1589,32 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
             }
             ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
-            std::vector<ggml_tensor*> initialized_tensors;
-            void* base    = ggml_backend_buffer_get_base(buffer);
-            size_t offset = aligned_offset(base, 0, ggml_backend_buffer_get_alignment(buffer));
-            for (TensorState* state : chunk) {
-                ggml_tensor* tensor     = state->tensor;
-                size_t tensor_size      = GGML_PAD(ggml_backend_buffer_get_alloc_size(buffer, tensor),
-                                                   ggml_backend_buffer_get_alignment(buffer));
-                enum ggml_status status = ggml_backend_tensor_alloc(buffer, tensor, static_cast<char*>(base) + offset);
-                if (status != GGML_STATUS_SUCCESS) {
-                    LOG_ERROR("model manager failed to initialize params tensor '%s'", ggml_get_name(tensor));
-                    for (ggml_tensor* initialized : initialized_tensors) {
-                        initialized->buffer = nullptr;
-                        initialized->data   = nullptr;
-                        initialized->extra  = nullptr;
+            if (!is_meta_buft) {
+                std::vector<ggml_tensor*> initialized_tensors;
+                void* base    = ggml_backend_buffer_get_base(buffer);
+                size_t offset = aligned_offset(base, 0, ggml_backend_buffer_get_alignment(buffer));
+                for (TensorState* state : chunk) {
+                    ggml_tensor* tensor     = state->tensor;
+                    size_t tensor_size      = GGML_PAD(ggml_backend_buffer_get_alloc_size(buffer, tensor),
+                                                       ggml_backend_buffer_get_alignment(buffer));
+                    enum ggml_status status = ggml_backend_tensor_alloc(buffer, tensor, static_cast<char*>(base) + offset);
+                    if (status != GGML_STATUS_SUCCESS) {
+                        LOG_ERROR("model manager failed to initialize params tensor '%s'", ggml_get_name(tensor));
+                        for (ggml_tensor* initialized : initialized_tensors) {
+                            initialized->buffer = nullptr;
+                            initialized->data   = nullptr;
+                            initialized->extra  = nullptr;
+                        }
+                        LOG_VERBOSE("model manager releasing params backend buffer (%6.2f MB, %zu tensors, %s)",
+                                    ggml_backend_buffer_get_size(buffer) / (1024.f * 1024.f),
+                                    initialized_tensors.size(),
+                                    ggml_backend_buffer_is_host(buffer) ? "RAM" : "VRAM");
+                        ggml_backend_buffer_free(buffer);
+                        return false;
                     }
-                    LOG_VERBOSE("model manager releasing params backend buffer (%6.2f MB, %zu tensors, %s)",
-                                ggml_backend_buffer_get_size(buffer) / (1024.f * 1024.f),
-                                initialized_tensors.size(),
-                                ggml_backend_buffer_is_host(buffer) ? "RAM" : "VRAM");
-                    ggml_backend_buffer_free(buffer);
-                    return false;
+                    initialized_tensors.push_back(tensor);
+                    offset += tensor_size;
                 }
-                initialized_tensors.push_back(tensor);
-                offset += tensor_size;
             }
 
             auto block    = std::make_unique<ParamsStorageBlock>();

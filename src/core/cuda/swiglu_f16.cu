@@ -210,7 +210,8 @@ namespace SD_CUDA_NAMESPACE {
         fp32_result = arch >= 0x1200 || (arch >= 0x908 && arch < 0x1010 && arch != 0x909 && arch != 0x90c);
 #else
         cudaDeviceProp props;
-        if (cudaGetDeviceProperties(&props, info.device) != cudaSuccess || props.major < 8)
+        if (cudaGetDeviceProperties(&props, info.device) != cudaSuccess ||
+            props.major < 6 || (props.major == 6 && props.minor != 0))
             return;
 #endif
         static bool fp32_modes[]  = {false, true};

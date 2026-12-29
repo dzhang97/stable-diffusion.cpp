@@ -88,6 +88,7 @@ public:
 private:
     bool validate(std::string* error) const;
     ggml_backend_t init_cached_backend(const std::string& name);
+    ggml_backend_t init_cached_meta_backend(const std::vector<std::string>& names);
 };
 
 bool sd_backend_is(ggml_backend_t backend, const std::string& name);

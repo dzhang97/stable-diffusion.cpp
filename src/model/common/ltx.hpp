@@ -178,6 +178,13 @@ namespace LTXV {
                                                      bool rope_interleaved) {
         auto ctx = runner_ctx->ggml_ctx;
         GGML_ASSERT(x->ne[0] == heads * dim_head);
+        if (pe != nullptr && pe->ne[0] == 2 * dim_head && pe->ne[1] == heads && pe->ne[2] == x->ne[1]) {
+            auto pe_flat  = ggml_reshape_4d(ctx, pe, 2, 2, dim_head / 2, pe->ne[1] * pe->ne[2]);
+            auto x_flat   = ggml_reshape_4d(ctx, x, dim_head, 1, x->ne[1] * heads, x->ne[2]);
+            auto out_flat = Rope::apply_rope(runner_ctx, x_flat, pe_flat, rope_interleaved);
+            auto out4     = ggml_reshape_4d(ctx, out_flat, dim_head, heads, x->ne[1], x->ne[2]);
+            return ggml_reshape_3d(ctx, out4, heads * dim_head, x->ne[1], x->ne[2]);
+        }
         if (pe != nullptr && pe->ne[3] == x->ne[1] * heads) {
             auto x_flat   = ggml_reshape_4d(ctx, x, dim_head, 1, x->ne[1] * heads, x->ne[2]);
             auto out_flat = Rope::apply_rope(runner_ctx, x_flat, pe, rope_interleaved);

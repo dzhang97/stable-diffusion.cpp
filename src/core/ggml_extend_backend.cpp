@@ -389,6 +389,9 @@ ggml_backend_buffer_type_t sd_backend_dev_host_buffer_type(ggml_backend_dev_t de
 
 bool sd_backend_is_cuda_family(ggml_backend_t backend) {
     const auto dev = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
+    if (dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META) {
+        return sd_backend_is(backend, "CUDA") || sd_backend_is(backend, "ROCm") || sd_backend_is(backend, "MUSA");
+    }
     const auto reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
     if (reg == nullptr) {
         return false;
@@ -654,10 +657,10 @@ bool sd_backend_cpu_set_n_threads(ggml_backend_t backend, int n_threads) {
 
 void sd_backend_set_buffer_cache_enabled(ggml_backend_t backend, bool enabled) {
     auto dev = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
-    if (dev == nullptr) {
+    auto reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (reg == nullptr) {
         return;
     }
-    auto reg                    = ggml_backend_dev_backend_reg(dev);
     using SetBufferCacheEnabled = void (*)(ggml_backend_t, bool);
     auto fn                     = reinterpret_cast<SetBufferCacheEnabled>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_buffer_cache_enabled"));
     if (fn != nullptr) {
@@ -667,10 +670,10 @@ void sd_backend_set_buffer_cache_enabled(ggml_backend_t backend, bool enabled) {
 
 void sd_backend_clear_buffer_cache(ggml_backend_t backend) {
     auto dev = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
-    if (dev == nullptr) {
+    auto reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (reg == nullptr) {
         return;
     }
-    auto reg               = ggml_backend_dev_backend_reg(dev);
     using ClearBufferCache = void (*)(ggml_backend_t);
     auto fn                = reinterpret_cast<ClearBufferCache>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_clear_buffer_cache"));
     if (fn != nullptr) {
@@ -679,7 +682,17 @@ void sd_backend_clear_buffer_cache(ggml_backend_t backend) {
 }
 
 bool sd_backend_get_buffer_cache_memory(ggml_backend_dev_t device, size_t& free_bytes, size_t& total_bytes, size_t& cached_bytes) {
-    auto reg                   = ggml_backend_dev_backend_reg(device);
+    auto reg = device != nullptr ? ggml_backend_dev_backend_reg(device) : nullptr;
+    if (reg == nullptr) {
+        if (device != nullptr) {
+            ggml_backend_dev_memory(device, &free_bytes, &total_bytes);
+        } else {
+            free_bytes  = 0;
+            total_bytes = 0;
+        }
+        cached_bytes = 0;
+        return false;
+    }
     using GetBufferCacheMemory = void (*)(ggml_backend_dev_t, size_t*, size_t*, size_t*);
     auto fn                    = reinterpret_cast<GetBufferCacheMemory>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_buffer_cache_memory"));
     if (fn == nullptr) {
@@ -692,7 +705,10 @@ bool sd_backend_get_buffer_cache_memory(ggml_backend_dev_t device, size_t& free_
 }
 
 void sd_backend_set_buffer_cache_limit(ggml_backend_dev_t device, size_t bytes) {
-    auto reg                  = ggml_backend_dev_backend_reg(device);
+    auto reg = device != nullptr ? ggml_backend_dev_backend_reg(device) : nullptr;
+    if (reg == nullptr) {
+        return;
+    }
     using SetBufferCacheLimit = void (*)(ggml_backend_dev_t, size_t);
     auto fn                   = reinterpret_cast<SetBufferCacheLimit>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_buffer_cache_limit"));
     if (fn != nullptr) {
@@ -702,10 +718,10 @@ void sd_backend_set_buffer_cache_limit(ggml_backend_dev_t device, size_t bytes) 
 
 ggml_backend_buffer_t sd_backend_try_alloc_buffer_from_cache(ggml_backend_buffer_type_t buft, size_t bytes) {
     auto device = ggml_backend_buft_get_device(buft);
-    if (device == nullptr) {
+    auto reg    = device != nullptr ? ggml_backend_dev_backend_reg(device) : nullptr;
+    if (reg == nullptr) {
         return nullptr;
     }
-    auto reg                      = ggml_backend_dev_backend_reg(device);
     using TryAllocBufferFromCache = ggml_backend_buffer_t (*)(ggml_backend_buffer_type_t, size_t);
     auto fn                       = reinterpret_cast<TryAllocBufferFromCache>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_try_alloc_buffer_from_cache"));
     return fn != nullptr ? fn(buft, bytes) : nullptr;
@@ -984,7 +1000,275 @@ static std::string primary_device_name(const std::string& value) {
     return names.empty() ? std::string() : names.front();
 }
 
+static bool sd_tp_ends_with(const std::string& s, const char* suffix) {
+    const size_t n = std::strlen(suffix);
+    return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
+static ggml_backend_meta_split_state sd_tp_make_equal_split(
+    ggml_backend_meta_split_axis axis,
+    int64_t total_ne,
+    size_t n_devs,
+    uint32_t nr,
+    int64_t granularity) {
+    ggml_backend_meta_split_state mirrored = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+    if (n_devs < 2 || nr == 0 || total_ne <= 0) {
+        return mirrored;
+    }
+    const int64_t denom = static_cast<int64_t>(n_devs) * static_cast<int64_t>(nr);
+    if (total_ne % denom != 0) {
+        return mirrored;
+    }
+    const int64_t per_dev = total_ne / denom;
+    if (per_dev <= 0 || (granularity > 1 && per_dev % granularity != 0)) {
+        return mirrored;
+    }
+    ggml_backend_meta_split_state st = {axis, {0}, {1}, 1};
+    st.n_segments                    = 1;
+    st.nr[0]                         = nr;
+    for (size_t j = 0; j < n_devs; ++j) {
+        st.ne[j] = per_dev;
+    }
+    return st;
+}
+
+static ggml_backend_meta_split_state sd_tp_get_split_state(const ggml_tensor* tensor, void* userdata) {
+    const size_t n_devs                    = *static_cast<const size_t*>(userdata);
+    ggml_backend_meta_split_state mirrored = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+    if (tensor == nullptr || n_devs < 2) {
+        return mirrored;
+    }
+    const std::string name(tensor->name);
+    if (name.empty()) {
+        return mirrored;
+    }
+
+    // LTX-2.5 per-head RoPE positional encoding split on heads axis.
+    if (name.find("ltx.tp_pe") != std::string::npos) {
+        if (tensor->ne[0] == 2 && tensor->ne[1] == 2 && tensor->ne[3] > 1 && tensor->ne[3] % 32 == 0) {
+            const uint32_t nr = static_cast<uint32_t>(tensor->ne[3] / 32);
+            return sd_tp_make_equal_split(GGML_BACKEND_SPLIT_AXIS_3, tensor->ne[3], n_devs, nr, 1);
+        }
+        return sd_tp_make_equal_split(GGML_BACKEND_SPLIT_AXIS_1, tensor->ne[1], n_devs, 1, 1);
+    }
+
+    // Krea-2 txtfusion blocks run attention_no_rope on short text sequences (<1% of compute); keep mirrored.
+    if (name.find("txtfusion.") != std::string::npos) {
+        return mirrored;
+    }
+
+    const bool is_2d_weight = tensor->ne[2] == 1 && tensor->ne[3] == 1 && tensor->ne[1] > 1;
+    const bool is_1d_vec    = tensor->ne[1] == 1 && tensor->ne[2] == 1 && tensor->ne[3] == 1;
+    const int64_t blck      = ggml_blck_size(tensor->type);
+
+    // 3-segment fused QKV (MiniMax-H3, Z-Image): [hidden, 3 * inner] -> SPLIT_AXIS_1, nr=3
+    if (is_2d_weight &&
+        (sd_tp_ends_with(name, ".attn.qkv_proj.weight") ||
+         sd_tp_ends_with(name, ".attention.qkv.weight"))) {
+        // Require inner/n_devs aligned to QK blck (256 for K-quants, 32 for Q8_0) so matching out_proj aligns too.
+        return sd_tp_make_equal_split(GGML_BACKEND_SPLIT_AXIS_1, tensor->ne[1], n_devs, 3, std::max<int64_t>(blck, 128));
+    }
+
+    // 2-segment fused SwiGLU (MiniMax-H3, Qwen-Image 2.1): [hidden, 2 * ffn] -> SPLIT_AXIS_1, nr=2
+    if (is_2d_weight &&
+        (sd_tp_ends_with(name, ".mlp.fc1.weight") ||
+         sd_tp_ends_with(name, ".mlp.fc1.up.weight") ||
+         sd_tp_ends_with(name, ".img_mlp.gate_up.weight"))) {
+        return sd_tp_make_equal_split(GGML_BACKEND_SPLIT_AXIS_1, tensor->ne[1], n_devs, 2, std::max<int64_t>(blck, 128));
+    }
+
+    // Column-parallel Attention Q/K/V/gate weights (MiniMax-H3 low-rank, Krea2, Qwen-Image 2.1, LTX-2.5, Wan2.2)
+    const bool is_col_attn_w =
+        sd_tp_ends_with(name, ".attn.q_proj.weight") ||
+        sd_tp_ends_with(name, ".attn.k_proj.weight") ||
+        sd_tp_ends_with(name, ".attn.v_proj.weight") ||
+        sd_tp_ends_with(name, ".attn.q_proj.up.weight") ||
+        sd_tp_ends_with(name, ".attn.k_proj.up.weight") ||
+        sd_tp_ends_with(name, ".attn.v_proj.up.weight") ||
+        sd_tp_ends_with(name, ".attn.wq.weight") ||
+        sd_tp_ends_with(name, ".attn.wk.weight") ||
+        sd_tp_ends_with(name, ".attn.wv.weight") ||
+        sd_tp_ends_with(name, ".attn.gate.weight") ||
+        sd_tp_ends_with(name, ".attn.to_q.weight") ||
+        sd_tp_ends_with(name, ".attn.to_k.weight") ||
+        sd_tp_ends_with(name, ".attn.to_v.weight") ||
+        sd_tp_ends_with(name, ".attn1.to_q.weight") ||
+        sd_tp_ends_with(name, ".attn1.to_k.weight") ||
+        sd_tp_ends_with(name, ".attn1.to_v.weight") ||
+        sd_tp_ends_with(name, ".attn2.to_q.weight") ||
+        sd_tp_ends_with(name, ".attn2.to_k.weight") ||
+        sd_tp_ends_with(name, ".attn2.to_v.weight") ||
+        sd_tp_ends_with(name, ".audio_attn1.to_q.weight") ||
+        sd_tp_ends_with(name, ".audio_attn1.to_k.weight") ||
+        sd_tp_ends_with(name, ".audio_attn1.to_v.weight") ||
+        sd_tp_ends_with(name, ".audio_attn2.to_q.weight") ||
+        sd_tp_ends_with(name, ".audio_attn2.to_k.weight") ||
+        sd_tp_ends_with(name, ".audio_attn2.to_v.weight") ||
+        sd_tp_ends_with(name, ".audio_to_video_attn.to_q.weight") ||
+        sd_tp_ends_with(name, ".audio_to_video_attn.to_k.weight") ||
+        sd_tp_ends_with(name, ".audio_to_video_attn.to_v.weight") ||
+        sd_tp_ends_with(name, ".video_to_audio_attn.to_q.weight") ||
+        sd_tp_ends_with(name, ".video_to_audio_attn.to_k.weight") ||
+        sd_tp_ends_with(name, ".video_to_audio_attn.to_v.weight") ||
+        sd_tp_ends_with(name, ".self_attn.q.weight") ||
+        sd_tp_ends_with(name, ".self_attn.k.weight") ||
+        sd_tp_ends_with(name, ".self_attn.v.weight") ||
+        sd_tp_ends_with(name, ".cross_attn.q.weight") ||
+        sd_tp_ends_with(name, ".cross_attn.k.weight") ||
+        sd_tp_ends_with(name, ".cross_attn.v.weight");
+    if (is_2d_weight && is_col_attn_w) {
+        return sd_tp_make_equal_split(GGML_BACKEND_SPLIT_AXIS_1, tensor->ne[1], n_devs, 1, 64);
+    }
+
+    // LTX-2.5 per-head attention gate logits: [dim, n_heads] (weight) and [n_heads] (bias)
+    if (is_2d_weight && sd_tp_ends_with(name, ".to_gate_logits.weight")) {
+        return sd_tp_make_equal_split(GGML_BACKEND_SPLIT_AXIS_1, tensor->ne[1], n_devs, 1, 1);
+    }
+    if (is_1d_vec && sd_tp_ends_with(name, ".to_gate_logits.bias")) {
+        return sd_tp_make_equal_split(GGML_BACKEND_SPLIT_AXIS_0, tensor->ne[0], n_devs, 1, 1);
+    }
+
+    // Column-parallel FFN gate/up weights (Krea2, Z-Image, LTX-2.5, Wan2.2)
+    const bool is_col_ffn_w =
+        sd_tp_ends_with(name, ".mlp.gate.weight") ||
+        sd_tp_ends_with(name, ".mlp.up.weight") ||
+        sd_tp_ends_with(name, ".feed_forward.w1.weight") ||
+        sd_tp_ends_with(name, ".feed_forward.w3.weight") ||
+        sd_tp_ends_with(name, ".ff.net.0.proj.weight") ||
+        sd_tp_ends_with(name, ".audio_ff.net.0.proj.weight") ||
+        sd_tp_ends_with(name, ".ffn.0.weight");
+    if (is_2d_weight && is_col_ffn_w) {
+        return sd_tp_make_equal_split(GGML_BACKEND_SPLIT_AXIS_1, tensor->ne[1], n_devs, 1, std::max<int64_t>(blck, 64));
+    }
+
+    // Biases and full-hidden QK-norm weights matching column-parallel projections (SPLIT_AXIS_0)
+    const bool is_col_bias_or_norm =
+        sd_tp_ends_with(name, ".attn.to_q.bias") ||
+        sd_tp_ends_with(name, ".attn.to_k.bias") ||
+        sd_tp_ends_with(name, ".attn.to_v.bias") ||
+        sd_tp_ends_with(name, ".attn1.to_q.bias") ||
+        sd_tp_ends_with(name, ".attn1.to_k.bias") ||
+        sd_tp_ends_with(name, ".attn1.to_v.bias") ||
+        sd_tp_ends_with(name, ".attn2.to_q.bias") ||
+        sd_tp_ends_with(name, ".attn2.to_k.bias") ||
+        sd_tp_ends_with(name, ".attn2.to_v.bias") ||
+        sd_tp_ends_with(name, ".audio_attn1.to_q.bias") ||
+        sd_tp_ends_with(name, ".audio_attn1.to_k.bias") ||
+        sd_tp_ends_with(name, ".audio_attn1.to_v.bias") ||
+        sd_tp_ends_with(name, ".audio_attn2.to_q.bias") ||
+        sd_tp_ends_with(name, ".audio_attn2.to_k.bias") ||
+        sd_tp_ends_with(name, ".audio_attn2.to_v.bias") ||
+        sd_tp_ends_with(name, ".audio_to_video_attn.to_q.bias") ||
+        sd_tp_ends_with(name, ".audio_to_video_attn.to_k.bias") ||
+        sd_tp_ends_with(name, ".audio_to_video_attn.to_v.bias") ||
+        sd_tp_ends_with(name, ".video_to_audio_attn.to_q.bias") ||
+        sd_tp_ends_with(name, ".video_to_audio_attn.to_k.bias") ||
+        sd_tp_ends_with(name, ".video_to_audio_attn.to_v.bias") ||
+        sd_tp_ends_with(name, ".self_attn.q.bias") ||
+        sd_tp_ends_with(name, ".self_attn.k.bias") ||
+        sd_tp_ends_with(name, ".self_attn.v.bias") ||
+        sd_tp_ends_with(name, ".cross_attn.q.bias") ||
+        sd_tp_ends_with(name, ".cross_attn.k.bias") ||
+        sd_tp_ends_with(name, ".cross_attn.v.bias") ||
+        sd_tp_ends_with(name, ".ff.net.0.proj.bias") ||
+        sd_tp_ends_with(name, ".audio_ff.net.0.proj.bias") ||
+        sd_tp_ends_with(name, ".ffn.0.bias") ||
+        (tensor->ne[0] > 256 &&
+         (sd_tp_ends_with(name, ".q_norm.weight") ||
+          sd_tp_ends_with(name, ".k_norm.weight") ||
+          sd_tp_ends_with(name, ".norm_q.weight") ||
+          sd_tp_ends_with(name, ".norm_k.weight") ||
+          sd_tp_ends_with(name, ".norm_k_img.weight")));
+    if (is_1d_vec && is_col_bias_or_norm) {
+        return sd_tp_make_equal_split(GGML_BACKEND_SPLIT_AXIS_0, tensor->ne[0], n_devs, 1, 1);
+    }
+
+    // Row-parallel Attention output & FFN down weights -> PARTIAL -> AllReduce
+    const bool is_row_w =
+        sd_tp_ends_with(name, ".attn.out_proj.weight") ||
+        sd_tp_ends_with(name, ".attn.out_proj.down.weight") ||
+        sd_tp_ends_with(name, ".attn.wo.weight") ||
+        sd_tp_ends_with(name, ".attention.out.weight") ||
+        sd_tp_ends_with(name, ".attn.to_out.0.weight") ||
+        sd_tp_ends_with(name, ".attn1.to_out.0.weight") ||
+        sd_tp_ends_with(name, ".attn2.to_out.0.weight") ||
+        sd_tp_ends_with(name, ".audio_attn1.to_out.0.weight") ||
+        sd_tp_ends_with(name, ".audio_attn2.to_out.0.weight") ||
+        sd_tp_ends_with(name, ".audio_to_video_attn.to_out.0.weight") ||
+        sd_tp_ends_with(name, ".video_to_audio_attn.to_out.0.weight") ||
+        sd_tp_ends_with(name, ".self_attn.o.weight") ||
+        sd_tp_ends_with(name, ".cross_attn.o.weight") ||
+        sd_tp_ends_with(name, ".mlp.fc2.weight") ||
+        sd_tp_ends_with(name, ".mlp.fc2.down.weight") ||
+        sd_tp_ends_with(name, ".mlp.down.weight") ||
+        sd_tp_ends_with(name, ".feed_forward.w2.weight") ||
+        sd_tp_ends_with(name, ".img_mlp.out.weight") ||
+        sd_tp_ends_with(name, ".ff.net.2.weight") ||
+        sd_tp_ends_with(name, ".audio_ff.net.2.weight") ||
+        sd_tp_ends_with(name, ".ffn.2.weight");
+    if (is_2d_weight && is_row_w) {
+        return sd_tp_make_equal_split(GGML_BACKEND_SPLIT_AXIS_0, tensor->ne[0], n_devs, 1, blck);
+    }
+
+    return mirrored;
+}
+
+ggml_backend_t SDBackendManager::init_cached_meta_backend(const std::vector<std::string>& names) {
+    if (names.size() < 2) {
+        return names.empty() ? nullptr : init_cached_backend(names.front());
+    }
+    auto& backends = shared_backends_ ? *shared_backends_ : backends_;
+    std::vector<ggml_backend_dev_t> devs;
+    std::string meta_key = "meta:";
+    for (const std::string& name : names) {
+        ggml_backend_t sub = init_cached_backend(name);
+        if (sub == nullptr || sd_backend_is_cpu(sub)) {
+            return nullptr;
+        }
+        ggml_backend_dev_t dev = ggml_backend_get_device(sub);
+        if (dev == nullptr) {
+            return nullptr;
+        }
+        if (std::find(devs.begin(), devs.end(), dev) == devs.end()) {
+            if (!devs.empty()) {
+                meta_key += "&";
+            }
+            meta_key += lower_copy(backend_device_name(dev));
+            devs.push_back(dev);
+        }
+    }
+    if (devs.size() < 2) {
+        return init_cached_backend(names.front());
+    }
+    auto it = backends.find(meta_key);
+    if (it != backends.end()) {
+        return it->second.get();
+    }
+    static size_t s_n_devs_storage[GGML_BACKEND_META_MAX_DEVICES + 1] = {
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    ggml_backend_dev_t meta_dev = ggml_backend_meta_device(
+        devs.data(), devs.size(), sd_tp_get_split_state, &s_n_devs_storage[devs.size()]);
+    if (meta_dev == nullptr) {
+        return nullptr;
+    }
+    ggml_backend_t meta_backend = ggml_backend_dev_init(meta_dev, nullptr);
+    if (meta_backend == nullptr) {
+        return nullptr;
+    }
+    LOG_INFO("initialized Tensor-Parallel meta backend: %s", ggml_backend_name(meta_backend));
+    SDBackendHandle handle(meta_backend);
+    backends.emplace(meta_key, std::move(handle));
+    return meta_backend;
+}
+
 ggml_backend_t SDBackendManager::runtime_backend(SDBackendModule module) {
+    const auto names = split_device_list(runtime_assignment_.get(module));
+    if (names.size() > 1 && split_mode(module) == SDSplitMode::ROW &&
+        (module == SDBackendModule::DIFFUSION || module == SDBackendModule::TE)) {
+        if (ggml_backend_t meta = init_cached_meta_backend(names)) {
+            return meta;
+        }
+    }
     return init_cached_backend(primary_device_name(runtime_assignment_.get(module)));
 }
 
@@ -998,8 +1282,15 @@ ggml_backend_t SDBackendManager::existing_backend(ggml_backend_dev_t device) con
 }
 
 std::vector<ggml_backend_t> SDBackendManager::runtime_backends(SDBackendModule module) {
+    const auto names = split_device_list(runtime_assignment_.get(module));
+    if (names.size() > 1 && split_mode(module) == SDSplitMode::ROW &&
+        (module == SDBackendModule::DIFFUSION || module == SDBackendModule::TE)) {
+        if (ggml_backend_t meta = init_cached_meta_backend(names)) {
+            return {meta};
+        }
+    }
     std::vector<ggml_backend_t> backends;
-    for (const std::string& name : split_device_list(runtime_assignment_.get(module))) {
+    for (const std::string& name : names) {
         ggml_backend_t backend = init_cached_backend(name);
         if (backend == nullptr) {
             LOG_ERROR("failed to initialize backend '%s' for module %s",
@@ -1084,8 +1375,8 @@ bool SDBackendManager::init(const char* backend_spec,
 }
 
 SDSplitMode SDBackendManager::split_mode(SDBackendModule module) const {
-    return lower_copy(trim_copy(split_mode_assignment_.get(module))) == "row" ? SDSplitMode::ROW
-                                                                              : SDSplitMode::LAYER;
+    const std::string m = lower_copy(trim_copy(split_mode_assignment_.get(module)));
+    return (m == "row" || m == "tp") ? SDSplitMode::ROW : SDSplitMode::LAYER;
 }
 
 ggml_backend_buffer_type_t SDBackendManager::split_buffer_type(ggml_backend_t backend,
@@ -1178,11 +1469,11 @@ bool SDBackendManager::validate(std::string* error) const {
     };
     auto validate_split_mode_name = [&](const std::string& name) -> bool {
         const std::string lower = lower_copy(trim_copy(name));
-        if (lower.empty() || lower == "layer" || lower == "row") {
+        if (lower.empty() || lower == "layer" || lower == "row" || lower == "tp") {
             return true;
         }
         if (error != nullptr) {
-            *error = "invalid split mode '" + name + "' (expected layer or row)";
+            *error = "invalid split mode '" + name + "' (expected layer, row, or tp)";
         }
         return false;
     };

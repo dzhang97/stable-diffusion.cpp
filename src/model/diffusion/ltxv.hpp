@@ -1010,7 +1010,13 @@ namespace LTXV {
 
             // Graph cuts retain computed tensors. Materialize the shared RoPE inputs once
             // so later segments can consume them without repeatedly uploading them.
+            const bool is_meta_backend = ctx->backend != nullptr &&
+                                         ggml_backend_get_device(ctx->backend) != nullptr &&
+                                         ggml_backend_dev_type(ggml_backend_get_device(ctx->backend)) == GGML_BACKEND_DEVICE_TYPE_META;
             auto retain_rope = [&](ggml_tensor* pe, const char* name) {
+                if (is_meta_backend) {
+                    return pe;
+                }
                 if (pe != nullptr && pe->buffer == nullptr) {
                     if (pe->op == GGML_OP_NONE) {
                         pe = ggml_dup(ctx->ggml_ctx, pe);
@@ -1253,8 +1259,11 @@ namespace LTXV {
             video_pe_key.add(config.num_attention_heads).add(config.attention_head_dim).add(config.positional_embedding_max_pos);
             video_pe_key.add(std::get<0>(config.vae_scale_factors)).add(std::get<1>(config.vae_scale_factors));
             video_pe_key.add(std::get<2>(config.vae_scale_factors));
+            const bool is_meta                              = runtime_backend != nullptr &&
+                                                              ggml_backend_get_device(runtime_backend) != nullptr &&
+                                                              ggml_backend_dev_type(ggml_backend_get_device(runtime_backend)) == GGML_BACKEND_DEVICE_TYPE_META;
             constexpr int64_t minimum_cached_video_elements = 4 * 1024 * 1024;
-            const bool cache_video_rope                     = device_pe_cache_enabled_ && sd_backend_is_cuda_family(runtime_backend) &&
+            const bool cache_video_rope                     = !is_meta && device_pe_cache_enabled_ && sd_backend_is_cuda_family(runtime_backend) &&
                                                               video_token_count * config.hidden_size >= minimum_cached_video_elements;
             // Both video RoPE inputs depend on the same geometry, frame rate and positions.
             if (device_pe_key_ && !(*device_pe_key_ == video_pe_key)) {
@@ -1291,6 +1300,9 @@ namespace LTXV {
                     return sd::Tensor<float>({2, 2, config.attention_head_dim / 2, video_token_count * config.num_attention_heads}, std::move(video_pe_vec));
                 },
                 cache_video_rope);
+            if (is_meta) {
+                ggml_set_name(video_pe, "ltx.tp_pe");
+            }
 
             ggml_tensor* audio_pe       = nullptr;
             ggml_tensor* video_cross_pe = nullptr;
@@ -1309,6 +1321,9 @@ namespace LTXV {
                                                                 config.use_middle_indices_grid);
                     return sd::Tensor<float>({2, 2, config.audio_attention_head_dim / 2, ax->ne[1] * config.audio_num_attention_heads}, std::move(audio_pe_vec));
                 }));
+                if (is_meta) {
+                    ggml_set_name(audio_pe, "ltx.tp_pe");
+                }
 
                 int temporal_max_pos = std::max(config.positional_embedding_max_pos[0], config.audio_positional_embedding_max_pos[0]);
                 sd::PECacheKey video_cross_pe_key("ltxav_video_cross_pe");
@@ -1343,6 +1358,9 @@ namespace LTXV {
                         return sd::Tensor<float>({2, 2, config.audio_attention_head_dim / 2, video_token_count * config.audio_num_attention_heads}, std::move(video_cross_pe_vec));
                     },
                     cache_video_rope);
+                if (is_meta) {
+                    ggml_set_name(video_cross_pe, "ltx.tp_pe");
+                }
 
                 sd::PECacheKey audio_cross_pe_key("ltxav_audio_cross_pe");
                 audio_cross_pe_key.add(ax->ne[1]).add(config.audio_cross_attention_dim).add(config.audio_num_attention_heads);
@@ -1357,6 +1375,9 @@ namespace LTXV {
                                                                       true);
                     return sd::Tensor<float>({2, 2, config.audio_attention_head_dim / 2, ax->ne[1] * config.audio_num_attention_heads}, std::move(audio_cross_pe_vec));
                 }));
+                if (is_meta) {
+                    ggml_set_name(audio_cross_pe, "ltx.tp_pe");
+                }
             }
 
             auto runner_ctx = get_context();
